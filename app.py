@@ -161,31 +161,81 @@ def component_average(component):
     items = get_component_assessments(component['component_id'])
     if not items:
         return None
-    return sum(float(a['score']) for a in items) / sum(float(a['max_score']) for a in items) * 100
+    # Every activity has equal influence inside its grading component.
+    activity_percentages = [float(a['score']) / float(a['max_score']) * 100.0 for a in items]
+    return sum(activity_percentages) / len(activity_percentages)
 
 
 def calculate_subject_grade(subject_id):
+    """Calculate a provisional standing from components that already have records.
+
+    Each recorded activity is first converted to a percentage. Those percentages
+    are averaged equally inside the component. Component weights are then
+    normalized across components with records, so missing future work does not
+    hide an early warning. The result is not an official final grade.
+    """
     components = get_components(subject_id)
     if not components:
-        return None, 'No grading components configured.'
-    total_weight = sum(float(c['weight']) for c in components)
-    if not math.isclose(total_weight, 100.0, abs_tol=0.01):
-        return None, f'Grading weights total {total_weight:.2f}%; they must equal 100%.'
+        return None, {
+            'message': 'No grading components configured.',
+            'breakdown': [], 'missing_components': [],
+            'recorded_weight': 0.0, 'configured_weight': 0.0,
+            'provisional': True
+        }
+
+    configured_weight = sum(float(c['weight']) for c in components)
+    if configured_weight > 100.0001:
+        return None, {
+            'message': f'Configured grading weights exceed 100% ({configured_weight:.2f}%).',
+            'breakdown': [], 'missing_components': [],
+            'recorded_weight': 0.0, 'configured_weight': configured_weight,
+            'provisional': True
+        }
+
     weighted_total = 0.0
-    missing = []
+    recorded_weight = 0.0
     breakdown = []
+    missing_components = []
     for component in components:
         component['subject_id'] = subject_id
         average = component_average(component)
+        weight = float(component['weight'])
         if average is None:
-            missing.append(component['component_name'])
+            missing_components.append(component['component_name'])
+            breakdown.append({
+                'Component': component['component_name'],
+                'Weight': weight,
+                'Average': None,
+                'Weighted contribution': None,
+                'Status': 'No records yet'
+            })
             continue
-        weighted = average * float(component['weight']) / 100
-        weighted_total += weighted
-        breakdown.append({'Component': component['component_name'], 'Weight': float(component['weight']), 'Average': average, 'Weighted contribution': weighted})
-    if missing:
-        return None, 'Add scores or attendance records for: ' + ', '.join(missing) + '.'
-    return weighted_total, breakdown
+        weighted_total += average * weight
+        recorded_weight += weight
+        breakdown.append({
+            'Component': component['component_name'],
+            'Weight': weight,
+            'Average': average,
+            'Weighted contribution': average * weight / 100,
+            'Status': 'Recorded'
+        })
+
+    provisional = bool(missing_components) or not math.isclose(configured_weight, 100.0, abs_tol=0.01)
+    details = {
+        'message': '',
+        'breakdown': breakdown,
+        'missing_components': missing_components,
+        'recorded_weight': recorded_weight,
+        'configured_weight': configured_weight,
+        'provisional': provisional
+    }
+    if recorded_weight == 0:
+        details['message'] = 'No grade activities or attendance records have been entered yet.'
+        return None, details
+
+    # Normalize by only the weights of components that currently have records.
+    current_standing = weighted_total / recorded_weight
+    return current_standing, details
 
 
 def get_summaries(uid):
@@ -195,17 +245,29 @@ def get_summaries(uid):
         LEFT JOIN attendance a ON a.subject_id=s.subject_id WHERE s.user_id=:uid ORDER BY s.subject_name''', {'uid':uid}, fetch=True)
     for row in rows:
         row['attendance_rate'] = attendance_rate(row.get('classes_attended') or 0, row.get('total_classes') or 0)
-        calculated, grade_result = calculate_subject_grade(row['subject_id'])
+        calculated, grade_details = calculate_subject_grade(row['subject_id'])
         row['final_grade'] = calculated
+        row['missing_components'] = grade_details['missing_components']
+        row['recorded_component_weight'] = grade_details['recorded_weight']
+        row['configured_component_weight'] = grade_details['configured_weight']
+        row['grade_provisional'] = grade_details['provisional']
         if calculated is None:
-            row['grade_status'] = 'PENDING'
-            row['grade_note'] = grade_result
+            row['grade_status'] = 'NO GRADE RECORDS'
+            row['grade_note'] = grade_details['message']
         else:
-            row['grade_status'] = 'PASSED' if calculated >= PASSING_GRADE else 'FAILED'
-            row['grade_note'] = f'Computed weighted grade: {calculated:.2f}%'
+            outlook = 'ON TRACK' if calculated >= PASSING_GRADE else 'AT RISK'
+            row['grade_status'] = f'PROVISIONAL — {outlook}' if grade_details['provisional'] else outlook
+            row['grade_note'] = (
+                f'Current standing: {calculated:.2f}%, calculated from '
+                f'{grade_details["recorded_weight"]:.2f}% of configured component weights.'
+            )
+            if row['missing_components']:
+                row['grade_note'] += ' No records yet for: ' + ', '.join(row['missing_components']) + '.'
+            if not math.isclose(grade_details['configured_weight'], 100.0, abs_tol=0.01):
+                row['grade_note'] += f' Configured component weights currently total {grade_details["configured_weight"]:.2f}%, not 100%.'
         row.update(assess_risk(row.get('final_grade'), row['attendance_rate']))
         if row['level'] == 'LOW':
-            row['reason_summary'] = 'No risk indicators triggered.'
+            row['reason_summary'] = ('No grade activities have been recorded yet; attendance is within the safe range.' if row.get('final_grade') is None else 'All recorded risk indicators are currently in a safe range.')
         else:
             row['reason_summary'] = ' '.join(row['reasons'])
     return sorted(rows, key=lambda r:(LEVEL_ORDER[r['level']], r['subject_name'].lower()))
@@ -310,11 +372,11 @@ def main_app(user):
             grades = [s['final_grade'] for s in summaries if s['final_grade'] is not None]
             counts = {level:sum(s['level']==level for s in summaries) for level in LEVEL_ORDER}
             c1,c2,c3,c4 = st.columns(4)
-            c1.metric('Subjects',len(summaries)); c2.metric('Average grade',fmt(sum(grades)/len(grades)) if grades else '-')
+            c1.metric('Subjects',len(summaries)); c2.metric('Average current standing',fmt(sum(grades)/len(grades),'%') if grades else '-')
             c3.metric('High risk',counts['HIGH']); c4.metric('Medium risk',counts['MEDIUM'])
             st.subheader('Subject overview')
             if summaries:
-                st.dataframe([{'Subject':s['subject_name'],'Instructor':s['instructor'] or '-','Final grade':fmt(s['final_grade']),'Grade status':s['grade_status'],'Attendance':fmt(s['attendance_rate'],'%'),'Risk':s['level']} for s in summaries], use_container_width=True, hide_index=True)
+                st.dataframe([{'Subject':s['subject_name'],'Instructor':s['instructor'] or '-','Current standing':fmt(s['final_grade'],'%'),'Grade outlook':s['grade_status'],'Missing components':', '.join(s['missing_components']) or '-','Attendance':fmt(s['attendance_rate'],'%'),'Risk':s['level']} for s in summaries], use_container_width=True, hide_index=True)
             else: st.info('No subjects yet. Add your first subject in the Subjects page.')
         elif page == 'Subjects':
             st.subheader('Manage subjects and grading systems')
@@ -403,7 +465,7 @@ def main_app(user):
                     else: st.success('Your grading weights total 100%.')
         elif page == 'Grades':
             st.subheader('Manage grades by subject and grading component')
-            st.caption('Each subject has its own grading formula. Add quizzes, activities, assignments, projects, laboratory work, and exams under the appropriate grading component. The component average is multiplied by its configured weight.')
+            st.caption('Each subject has its own grading formula. Every recorded activity counts equally within its component, then each component is weighted according to the subject grading system. Current standing uses the records already entered.')
             if not subjects: st.info('Add a subject first.')
             else:
                 selected=st.selectbox('Subject',list(subject_options),key='grade_subject'); sid=subject_options[selected]; require_subject(sid,user['user_id'])
@@ -470,10 +532,19 @@ def main_app(user):
                         avg=component_average(comp)
                         breakdown.append({'Component':comp['component_name'],'Weight':f"{float(comp['weight']):.2f}%",'Average':f'{avg:.2f}%' if avg is not None else 'Not recorded','Weighted contribution':f'{avg*float(comp["weight"])/100:.2f}' if avg is not None else '-'})
                     st.dataframe(breakdown,use_container_width=True,hide_index=True)
-                    final_grade, status=calculate_subject_grade(sid)
-                    if final_grade is None: st.info('Final grade pending: '+status)
-                    else: st.metric(f'{selected} — Computed final grade',f'{final_grade:.2f}%')
-            st.dataframe([{'Subject':s['subject_name'],'Final grade':fmt(s['final_grade']),'Grade status':s['grade_status']} for s in summaries],use_container_width=True,hide_index=True)
+                    final_grade, grade_details=calculate_subject_grade(sid)
+                    if final_grade is None:
+                        st.info(grade_details['message'])
+                    else:
+                        outlook = 'ON TRACK' if final_grade >= PASSING_GRADE else 'AT RISK'
+                        label = f'{selected} — Provisional current standing' if grade_details['provisional'] else f'{selected} — Current standing'
+                        st.metric(label, f'{final_grade:.2f}%')
+                        if grade_details['missing_components']:
+                            st.warning('No records yet for these components: ' + ', '.join(grade_details['missing_components']) + '. The current standing uses only components with records.')
+                        if not math.isclose(grade_details['configured_weight'], 100.0, abs_tol=0.01):
+                            st.warning(f"Configured component weights currently total {grade_details['configured_weight']:.2f}%. Complete the grading setup so the total equals 100%.")
+                        st.caption(f'Current grade outlook: {outlook}. This is a provisional estimate based on recorded work, not an official final grade.')
+            st.dataframe([{'Subject':s['subject_name'],'Current standing':fmt(s['final_grade'],'%'),'Grade outlook':s['grade_status'],'Missing components':', '.join(s['missing_components']) or '-'} for s in summaries],use_container_width=True,hide_index=True)
         elif page == 'Attendance':
             st.subheader('Manage attendance')
             if not subjects: st.info('Add a subject first.')
@@ -491,14 +562,14 @@ def main_app(user):
             st.dataframe([{'Subject':s['subject_name'],'Attended':s['classes_attended'],'Total':s['total_classes'],'Attendance rate':fmt(s['attendance_rate'],'%')} for s in summaries],use_container_width=True,hide_index=True)
         elif page == 'Risk Assessment':
             st.subheader('Risk assessment')
-            st.caption("Risk indicators use the subject's computed weighted grade and attendance rate. Assignment and project scores are included through the subject's grading components in Grades.")
+            st.caption("Risk indicators use your current standing from recorded activities and your recorded attendance. Activities within each grading component are averaged equally; component weights are then applied. Missing future activities do not block an early warning.")
             if summaries:
-                st.dataframe([{'Subject':s['subject_name'],'Final grade':fmt(s['final_grade'],'%'),'Grade status':s['grade_status'],'Attendance':fmt(s['attendance_rate'],'%'),'Risk level':s['level'],'Risk points':s['points'],'Risk explanation':s['reason_summary']} for s in summaries],use_container_width=True,hide_index=True)
-                pending = [s for s in summaries if s['final_grade'] is None]
-                if pending:
-                    with st.expander('Why some grades are pending'):
-                        for subject in pending:
-                            st.write(f"**{subject['subject_name']}:** {subject['grade_note']}")
+                st.dataframe([{'Subject':s['subject_name'],'Current standing':fmt(s['final_grade'],'%'),'Grade outlook':s['grade_status'],'Missing components':', '.join(s['missing_components']) or '-','Attendance':fmt(s['attendance_rate'],'%'),'Risk level':s['level'],'Risk points':s['points'],'Risk explanation':s['reason_summary']} for s in summaries],use_container_width=True,hide_index=True)
+                no_grade_records = [s for s in summaries if s['final_grade'] is None]
+                if no_grade_records:
+                    with st.expander('Subjects with no grade activities recorded yet'):
+                        for subject in no_grade_records:
+                            st.write(f"**{subject['subject_name']}:** {subject['grade_note']} Risk assessment still uses any attendance records available.")
             else: st.info('Add subjects and records to see risk assessments.')
         elif page == 'Warning Alerts':
             st.subheader('Warning alerts')
@@ -506,6 +577,10 @@ def main_app(user):
             if not alerts: st.success('No warnings. None of your subjects are currently at risk.')
             for s in alerts:
                 with st.expander(f"{s['level']} RISK — {s['subject_name']}",expanded=True):
+                    if s['final_grade'] is not None:
+                        st.write(f"Current standing: **{s['final_grade']:.2f}%** ({s['grade_status']})")
+                    if s['missing_components']:
+                        st.caption('Components still without records: ' + ', '.join(s['missing_components']))
                     for reason in s['reasons']: st.write('• '+reason)
                     for advice in s['advice']: st.info(advice)
         elif page == 'Reports':
@@ -513,13 +588,13 @@ def main_app(user):
             lines=['STUDENT ACADEMIC PERFORMANCE REPORT','='*60,f"Student: {user['full_name']}",f"Generated: {datetime.now():%B %d, %Y %I:%M %p}",f'Passing grade used: {PASSING_GRADE:g}','='*60]
             if not summaries: lines.append('No subjects have been added yet.')
             for s in summaries:
-                lines += ['',s['subject_name']+(f" (Instructor: {s['instructor']})" if s['instructor'] else ''),f"Computed final grade: {fmt(s['final_grade'])} | Status: {s['grade_status']}",f"Attendance: {s['classes_attended'] or 0}/{s['total_classes'] or 0} ({fmt(s['attendance_rate'],'%')})",f"RISK LEVEL: {s['level']}"]
+                lines += ['',s['subject_name']+(f" (Instructor: {s['instructor']})" if s['instructor'] else ''),f"Current standing: {fmt(s['final_grade'],'%')} | Grade outlook: {s['grade_status']}",f"Missing components: {', '.join(s['missing_components']) if s['missing_components'] else 'None'}",f"Attendance: {s['classes_attended'] or 0}/{s['total_classes'] or 0} ({fmt(s['attendance_rate'],'%')})",f"RISK LEVEL: {s['level']}"]
                 lines += ['  - '+reason for reason in s['reasons']]
             report='\n'.join(lines)
             st.text_area('Report preview',report,height=380)
             st.download_button('Download report (.txt)',report,file_name='academic_report.txt',mime='text/plain')
-            output=io.StringIO(); writer=csv.writer(output); writer.writerow(['Subject','Instructor','Final grade','Grade status','Classes attended','Total classes','Attendance rate','Risk level'])
-            for s in summaries: writer.writerow([s['subject_name'],s['instructor'],s['final_grade'],s['grade_status'],s['classes_attended'],s['total_classes'],s['attendance_rate'],s['level']])
+            output=io.StringIO(); writer=csv.writer(output); writer.writerow(['Subject','Instructor','Current standing','Grade outlook','Missing components','Classes attended','Total classes','Attendance rate','Risk level'])
+            for s in summaries: writer.writerow([s['subject_name'],s['instructor'],s['final_grade'],s['grade_status'],', '.join(s['missing_components']),s['classes_attended'],s['total_classes'],s['attendance_rate'],s['level']])
             st.download_button('Export report (.csv)',output.getvalue(),file_name='academic_report.csv',mime='text/csv')
     except ValueError as e:
         st.error(str(e))
